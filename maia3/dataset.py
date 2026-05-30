@@ -41,11 +41,16 @@ def get_legal_moves_mask(board, all_moves_dict):
     return legal_moves_mask
 
 
-def get_historical_tokens(board_history, cfg, base, inc, clk_left_before, clk_ponder):
+def get_historical_tokens(board_history, cfg, base=0.0, inc=0.0,
+                          clk_left_before=0.0, clk_ponder=0.0):
     """Build the (64, dim) input tensor for the model from a deque of past board tokenizations.
 
     For inference, we always pad with the earliest position when history is short, regardless
     of cfg.use_padding (otherwise we couldn't infer at all early in a game).
+
+    Time-control fields (base, inc, clk_left_before, clk_ponder) are appended ONLY when
+    cfg.include_time_info is True. When False they are ignored — there is no ponder dimension
+    in the model's input, and the parameters are kept only for backward-compatible call sites.
     """
 
     historical_tokens = torch.cat(list(board_history), dim=1)  # (64, 12 * len(history))
@@ -58,9 +63,6 @@ def get_historical_tokens(board_history, cfg, base, inc, clk_left_before, clk_po
                                        torch.full((64, 1), base / 100),
                                        torch.full((64, 1), inc / 100),
                                        torch.full((64, 1), clk_left_before / 100),
-                                       torch.full((64, 1), clk_ponder / 100)], dim=1)
-    else:
-        historical_tokens = torch.cat([historical_tokens,
                                        torch.full((64, 1), clk_ponder / 100)], dim=1)
 
     return historical_tokens

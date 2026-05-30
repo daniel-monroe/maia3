@@ -349,13 +349,11 @@ class MAIA3Model(nn.Module):
 
 
     def forward(self, tokens, self_elos, oppo_elos):
-        # Adjust token slicing based on whether time info is included
-        # When include_time_info=True: keep 12*history + 3 (exclude last clk_ponder which is label)
-        # When include_time_info=False: keep 12*history (no time dims except clk_ponder which is label)
+        # When include_time_info=True the dataset appends 4 time-control fields and the last one
+        # (clk_ponder) is a label, so strip it. When include_time_info=False the dataset emits no
+        # time channels at all, so tokens are already at 12*history dim — nothing to strip.
         if self.cfg.include_time_info:
             tokens = tokens[:, :, :12 * self.cfg.history + 4 - 1]  # (B, 64, 12*history + 3), last dim is label
-        else:
-            tokens = tokens[:, :, :12 * self.cfg.history]  # (B, 64, 12*history), clk_ponder already excluded
 
         self_elo_embs = self.interpolate_elo(self_elos)      # (B, dim_emb)
         oppo_elo_embs = self.interpolate_elo(oppo_elos)      # (B, dim_emb)
@@ -395,6 +393,11 @@ class MAIA3Model(nn.Module):
 
         x = self.last_ln(x.mean(dim=1))
         logits_value = self.fc_value(F.relu(self.fc_value_hid(x)))          # (B, 3)
-        logits_ponder = self.fc_ponder(F.relu(self.fc_ponder_hid(x)))      # (B, 1)
+        if self.cfg.include_time_info:
+            logits_ponder = self.fc_ponder(F.relu(self.fc_ponder_hid(x)))  # (B, 1)
+        else:
+            # No time-control inputs => no meaningful ponder output. Return zeros so callers
+            # can't accidentally read or expose a stale prediction.
+            logits_ponder = torch.zeros(x.size(0), 1, device=x.device, dtype=x.dtype)
 
         return logits_move, logits_value, logits_ponder.squeeze(1)  # (B, 4352), (B, 3), (B,)

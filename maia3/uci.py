@@ -276,8 +276,11 @@ class Maia3UCIEngine:
         return history
 
     def _tokens_from_history(self, history):
-        return get_historical_tokens(history, self.cfg,
-                                     base=0.0, inc=0.0, clk_left_before=0.0, clk_ponder=0.0)
+        # The UCI wrapper does not extract any time-control info from the protocol, so we
+        # always call with the default zeros. With cfg.include_time_info=False (the default
+        # for built-in maia3 checkpoints) these are ignored entirely — the model has no
+        # ponder dimension to fill.
+        return get_historical_tokens(history, self.cfg)
 
     @torch.no_grad()
     def _move_from_index(self, idx):
