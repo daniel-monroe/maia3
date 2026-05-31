@@ -9,6 +9,30 @@ the input is padded with the current position.
 The easiest path is `maia3-uci --model maia3-79m`, which applies the matching
 architecture preset and downloads the checkpoint from Hugging Face if needed.
 Advanced users can still pass architectural flags directly for custom checkpoints.
+
+Ponder time prediction
+----------------------
+The model has an unused-by-default ponder-time head (predicts how long a human
+would think about the position). It is OFF for the shipped maia3-5m/23m/79m
+presets: they were trained with include_time_info=False, and the head's weights
+are dropped at load time (see --use-ponder-info below). Even when loaded, the
+UCI engine does not emit the ponder estimate over the protocol -- there is no
+standard UCI field for "predicted thinking time". To use a custom checkpoint
+that was trained with include_time_info=True and the 30-bucket categorical
+ponder head (see models.py:fc_ponder for the exact bucket layout), pass
+--include-time-info --use-ponder-info and read the third value returned by
+MAIA3Model.forward yourself.
+
+UCI clock handling for include_time_info=True checkpoints
+---------------------------------------------------------
+The UCI engine does not parse `go wtime/btime/winc/binc` and so cannot supply
+real clock data to the model. Time-info-trained checkpoints (e.g. the
+maia3-23m-ponder preset) get an in-distribution 3+2 blitz surrogate
+(base=180s, inc=2s, clk_left_before=180s, clk_ponder=0s) on every forward.
+This restores a calibrated WDL at startpos -- without it, the model receives
+all-zero time fields and confidently reports the side-to-move loses ~80% of
+games. To use real GUI clock data the surrogate needs to be replaced; see
+_tokens_from_history below.
 """
 
 import argparse
@@ -82,6 +106,12 @@ def parse_args(argv=None):
     parser.add_argument("--use-padding", "--use_padding", dest="use_padding", action="store_true", default=False)
     parser.add_argument("--include-time-info", "--include_time_info", dest="include_time_info",
                         action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--use-ponder-info", "--use_ponder_info", dest="use_ponder_info",
+                        action=argparse.BooleanOptionalAction, default=False,
+                        help="If False, drop fc_ponder*/fc_ponder_hid* weights from the checkpoint "
+                             "at load time. The ponder head stays at the model's default "
+                             "architecture (30 log-spaced buckets) and its output is zeroed in "
+                             "the model forward.")
 
     # Transformer
     parser.add_argument("--dim-emb", "--dim_emb", dest="dim_emb", type=int, default=128)
@@ -148,7 +178,20 @@ def load_model(cfg):
     # Older checkpoints used "smolgen" naming; the current model uses "gab".
     renamed = {k.replace("smolgen", "gab"): v for k, v in state_dict.items()}
 
+    ponder_dropped = False
+    if not getattr(cfg, "use_ponder_info", False):
+        dropped = [k for k in renamed if k.startswith("fc_ponder_hid.") or k.startswith("fc_ponder.")]
+        for k in dropped:
+            renamed.pop(k)
+        ponder_dropped = bool(dropped)
+
     missing, unexpected = model.load_state_dict(renamed, strict=False)
+    # The ponder head is intentionally left at random init when --use-ponder-info=false; its
+    # output is zeroed in forward(). Suppress the missing-key warning for those slots so the
+    # default path is quiet.
+    if ponder_dropped:
+        missing = [k for k in missing
+                   if not (k.startswith("fc_ponder.") or k.startswith("fc_ponder_hid."))]
     if missing:
         print(f"warning: missing keys: {missing[:5]}{'...' if len(missing) > 5 else ''}",
               file=sys.stderr, flush=True)
@@ -276,11 +319,19 @@ class Maia3UCIEngine:
         return history
 
     def _tokens_from_history(self, history):
-        # The UCI wrapper does not extract any time-control info from the protocol, so we
-        # always call with the default zeros. With cfg.include_time_info=False (the default
-        # for built-in maia3 checkpoints) these are ignored entirely — the model has no
-        # ponder dimension to fill.
-        return get_historical_tokens(history, self.cfg)
+        # The UCI wrapper does not extract real time-control info from the protocol
+        # (`go wtime/btime/winc/binc` are ignored). With cfg.include_time_info=False the
+        # ponder/time fields are dropped entirely and nothing depends on this. With
+        # cfg.include_time_info=True (e.g. maia3-23m-ponder) the model was trained with
+        # non-zero time inputs and behaves badly on all-zero placeholders — at startpos
+        # at elo=1500 with zeros, it returns W=186/D=7/L=808 for the side to move.
+        # As a stop-gap we feed an in-distribution 3+2 blitz default with both clocks
+        # full (180 s base, 2 s increment, 180 s remaining, 0 s opponent ponder), which
+        # restores a near-50/50 WDL at startpos. clk_ponder is left at 0 because the UCI
+        # protocol doesn't tell us how long the opponent thought between updates.
+        return get_historical_tokens(history, self.cfg,
+                                     base=180.0, inc=2.0, clk_left_before=180.0,
+                                     clk_ponder=0.0)
 
     @torch.no_grad()
     def _move_from_index(self, idx):
@@ -315,8 +366,13 @@ class Maia3UCIEngine:
         self_elos = torch.tensor([self.self_elo], dtype=torch.long, device=self.cfg.device)
         oppo_elos = torch.tensor([self.oppo_elo], dtype=torch.long, device=self.cfg.device)
 
+        # The third return value is a scalar predicted human ponder time (seconds), decoded
+        # from a 30-way log-spaced categorical head in models.py. It's zero unless the
+        # checkpoint was trained with include_time_info=True AND --use-ponder-info is set;
+        # see the long comment on fc_ponder in models.py. We don't surface it through UCI
+        # — the standard protocol has no field for "predicted thinking time".
         with autocast('cuda', enabled=self.cfg.use_amp and self.cfg.device.startswith('cuda')):
-            logits_move, _logits_value, _ = self.model(tokens, self_elos, oppo_elos)
+            logits_move, _logits_value, _ponder_seconds = self.model(tokens, self_elos, oppo_elos)
 
         logits = logits_move[0].float()
         mask = legal_mask.to(self.cfg.device)

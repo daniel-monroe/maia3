@@ -83,6 +83,7 @@ automatically.
 | --- | --- | --- | --- |
 | 5M | First try, CPU, chess GUIs | `UofTCSSLab/Maia3-5M` | `maia3-5m` |
 | 23M | Better accuracy | `UofTCSSLab/Maia3-23M` | `maia3-23m` |
+| 23M + ponder | Predicts human thinking time alongside moves | `UofTCSSLab/Maia3-23M-ponder` | `maia3-23m-ponder` |
 | 79M | Best accuracy | `UofTCSSLab/Maia3-79M` | `maia3-79m` |
 | 3M ablation | Paper ablation | `UofTCSSLab/Maia3-ablate-3M` | `maia3-3m-ablation` |
 
@@ -92,6 +93,7 @@ Short aliases also work:
 maia3-uci --model 3m
 maia3-uci --model 5m
 maia3-uci --model 23m
+maia3-uci --model 23m-ponder
 maia3-uci --model 79m
 ```
 
@@ -144,6 +146,53 @@ User-facing options:
 - `Temperature`: move sampling temperature. `0` means argmax.
 - `TopP`: nucleus sampling threshold. `1.0` disables top-p filtering.
 - `MultiPV`: number of likely human moves to show as UCI info lines.
+
+### Ponder time prediction
+
+Maia3 has a ponder-time head that predicts how long a human would think about
+a position. It is **off by default** and is **not exposed over the UCI
+protocol** (there is no standard field for "predicted thinking time"), so this
+is only relevant if you are loading a custom checkpoint and reading the model
+outputs programmatically.
+
+- The shipped `maia3-5m` / `maia3-23m` / `maia3-79m` presets were trained with
+  `include_time_info=False`. The ponder head's output is forced to zero in the
+  forward pass and its weights are skipped at load time.
+- To enable it on a checkpoint that was trained with `include_time_info=True`,
+  pass `--include-time-info --use-ponder-info`. The third value returned by
+  `MAIA3Model.forward` is then a scalar expected thinking time in seconds,
+  computed as `sum(softmax(logits) * bucket_centers)` over a 30-way log-spaced
+  categorical head with bucket `i ∈ [0, 29]` centered at
+  `time_i = 10 ** (-1.0 + (i + 0.5) * 0.1) - 0.1` seconds. The covered range
+  spans roughly **0.01 s up to ~89 s**:
+
+  | bucket | log10 center | center time (s) |
+  | --- | --- | --- |
+  | 0 | -0.95 | 0.01 |
+  | 5 | -0.45 | 0.25 |
+  | 10 | +0.05 | 1.02 |
+  | 15 | +0.55 | 3.45 |
+  | 20 | +1.05 | 11.12 |
+  | 25 | +1.55 | 35.38 |
+  | 29 | +1.95 | 89.03 |
+
+  The bucket layout is fixed in code; this scheme is specific to one trained
+  checkpoint family (currently `maia3-23m-ponder`) and is not transferable to
+  models trained against a different bucketing.
+- The `maia3-23m-ponder` preset (alias `23m-ponder`,
+  `UofTCSSLab/Maia3-23M-ponder` on Hugging Face) is a 23M model trained with
+  both flags on. Selecting it via `--model maia3-23m-ponder` (or the launcher
+  executable of the same name) automatically applies the correct architecture
+  and sets both `include_time_info` and `use_ponder_info` to True.
+- **UCI clock data is not parsed.** Time-info-trained checkpoints would
+  produce garbage WDL on all-zero clocks (at startpos elo 1500 the model
+  reports the side-to-move loses ~80% of games), so when `include_time_info`
+  is True the engine substitutes an in-distribution **3+2 blitz default with
+  both clocks full**: `base=180s`, `inc=2s`, `clk_left_before=180s`,
+  `clk_ponder=0s`. This restores a near-50/50 WDL at startpos. If your GUI
+  passes real `go wtime/btime/winc/binc`, those values are still ignored —
+  thread them through `Maia3UCIEngine._tokens_from_history` if you need a
+  proper clock-aware setup.
 
 ## Use With Nibbler or Another Chess GUI
 

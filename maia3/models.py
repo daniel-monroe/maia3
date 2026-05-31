@@ -326,7 +326,25 @@ class MAIA3Model(nn.Module):
         self.fc_value = nn.Linear(cfg.head_hid_dim, 3)
 
         self.fc_ponder_hid = nn.Linear(cfg.dim_vit, cfg.head_hid_dim)
-        self.fc_ponder = nn.Linear(cfg.head_hid_dim, 1)
+        # Categorical ponder head: 30 log-spaced time buckets covering log10(t + 0.1) in
+        # [-1.0, +2.0]. Bucket i (0..29) has center
+        #     time_i = 10**(-1.0 + (i + 0.5) * 0.1) - 0.1   (seconds)
+        # giving centers from ~0.01s up to ~89s, i.e. the typical human move-time range.
+        #
+        # NOTE: this 30-bucket scheme is specific to ONE checkpoint trained with
+        # include_time_info=True (the 23M model at maia3-transformer/saves/
+        # epoch_1_2025_01.pt). The currently shipped maia3-5m/23m/79m presets do NOT use
+        # this head -- they were trained with include_time_info=False, so the ponder head
+        # produces zeros at inference time (see forward()) and the weights are dropped at
+        # load time when --use-ponder-info=false (the default; see uci.py:load_model).
+        self.fc_ponder = nn.Linear(cfg.head_hid_dim, 30)
+        # Bucket-center times in seconds, used to decode the 30-way categorical logits
+        # into a single expected-time scalar. Stored as a non-trainable buffer.
+        bucket_centers = torch.tensor(
+            [10.0 ** (-1.0 + (i + 0.5) * 0.1) - 0.1 for i in range(30)],
+            dtype=torch.float32,
+        )
+        self.register_buffer("ponder_bucket_centers", bucket_centers, persistent=False)
 
         self.proj_sq_from = nn.Linear(cfg.dim_vit, cfg.head_hid_dim, bias=False)
         self.proj_sq_to = nn.Linear(cfg.dim_vit, cfg.head_hid_dim, bias=False)
@@ -394,10 +412,16 @@ class MAIA3Model(nn.Module):
         x = self.last_ln(x.mean(dim=1))
         logits_value = self.fc_value(F.relu(self.fc_value_hid(x)))          # (B, 3)
         if self.cfg.include_time_info:
-            logits_ponder = self.fc_ponder(F.relu(self.fc_ponder_hid(x)))  # (B, 1)
+            logits_ponder = self.fc_ponder(F.relu(self.fc_ponder_hid(x)))  # (B, 30)
+            # Decode the categorical logits to a single expected-time scalar in seconds:
+            #   E[t] = sum_i softmax(logits)_i * bucket_center_i
+            # See the comment on fc_ponder above for the bucket layout. This scalar is
+            # only meaningful for the one checkpoint trained with the 30-bucket scheme.
+            probs = F.softmax(logits_ponder.float(), dim=-1)
+            ponder_seconds = (probs * self.ponder_bucket_centers.to(probs.device)).sum(dim=-1)
         else:
             # No time-control inputs => no meaningful ponder output. Return zeros so callers
             # can't accidentally read or expose a stale prediction.
-            logits_ponder = torch.zeros(x.size(0), 1, device=x.device, dtype=x.dtype)
+            ponder_seconds = torch.zeros(x.size(0), device=x.device, dtype=x.dtype)
 
-        return logits_move, logits_value, logits_ponder.squeeze(1)  # (B, 4352), (B, 3), (B,)
+        return logits_move, logits_value, ponder_seconds  # (B, 4352), (B, 3), (B,)

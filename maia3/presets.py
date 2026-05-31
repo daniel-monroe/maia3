@@ -8,6 +8,7 @@ _LAUNCHER_NAMES = {
     "maia3-3m-ablation",
     "maia3-5m",
     "maia3-23m",
+    "maia3-23m-ponder",
     "maia3-79m",
 }
 
@@ -56,3 +57,7 @@ def main_23m():
 
 def main_79m():
     _run_preset("maia3-79m")
+
+
+def main_23m_ponder():
+    _run_preset("maia3-23m-ponder")

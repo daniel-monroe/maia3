@@ -112,6 +112,29 @@ MODEL_SPECS = (
             "gab_intermediate_dim": 128,
         },
     ),
+    ModelSpec(
+        name="maia3-23m-ponder",
+        display_name="Maia3 23M (ponder)",
+        repo_id="UofTCSSLab/Maia3-23M-ponder",
+        checkpoint_filename="maia3-23m-ponder.pt",
+        aliases=("23m-ponder",),
+        config={
+            **BASE_SIZE_CONFIG,
+            "dim_vit": 512,
+            "head_hid_dim": 512,
+            "num_heads": 16,
+            "gab_gen_size": 128,
+            "gab_per_square_dim": 32,
+            "gab_intermediate_dim": 128,
+            # Ponder-capable preset: trained with the 4-channel time-control input
+            # (base, inc, clk_left_before, clk_ponder-as-label) and the 30-bucket
+            # categorical ponder head. Enabling include_time_info here matches the
+            # checkpoint's token_projection (512 x 355) and enables loading the
+            # fc_ponder weights via use_ponder_info=True.
+            "include_time_info": True,
+            "use_ponder_info": True,
+        },
+    ),
 )
 
 
